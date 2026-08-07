@@ -118,6 +118,9 @@ def test_rolling_loop_calls_per_group_and_keeps_last_summary(monkeypatch):
     tele = getattr(cc, "_active_compression_telemetry", None) or {}
     assert tele.get("chunking") is True
     assert tele.get("chunk_count") == len(rec.calls)
+    # 내구 속성 — telemetry dict가 세션 회전으로 유실돼도 방출부가 회수하는 경로 (8/7 16:22 실측 버그)
+    assert cc._last_chunking is True
+    assert cc._last_chunk_count == len(rec.calls)
 
 
 def test_chunk_failure_falls_back_to_single_shot(monkeypatch):

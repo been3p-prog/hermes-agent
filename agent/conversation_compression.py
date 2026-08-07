@@ -735,6 +735,17 @@ class CompressionExecutorSaturatedError(RuntimeError):
     """All compression pool slots are occupied; submission was refused."""
 
 
+class CompressionRecoveryRequired(RuntimeError):
+    """Compression could not run and the caller must enter handoff recovery."""
+
+    def __init__(self, decision: Any, messages: list) -> None:
+        disposition = getattr(getattr(decision, "disposition", None), "value", None)
+        reason = str(getattr(decision, "reason", "") or "compression stage unavailable")
+        super().__init__(reason)
+        self.disposition = str(disposition or "safe_hold")
+        self.messages = messages
+
+
 def _try_admit_compression_job() -> bool:
     """Reserve one bounded compression-pool admission slot (F6)."""
     global _compress_admitted_count
@@ -1171,8 +1182,16 @@ def _emit_compression_attempt_telemetry(
         payload["split_status"] = split_status
         if failure_class:
             payload["failure_class"] = failure_class
-        payload.setdefault("chunking", False)
-        payload.setdefault("chunk_count", 0)
+        # [2026-08-07] chunked rolling — telemetry dict가 회전/리셋으로 비어도 압축기의 내구
+        # 속성에서 실제 청킹 결과를 회수한다(16:22 실측: 3조각 롤링 성공이 chunking:false로 방출된 버그).
+        payload.setdefault(
+            "chunking",
+            bool(getattr(agent.context_compressor, "_last_chunking", False)),
+        )
+        payload.setdefault(
+            "chunk_count",
+            int(getattr(agent.context_compressor, "_last_chunk_count", 0) or 0),
+        )
         payload["fallback_used"] = bool(
             payload.get("fallback_used")
             or getattr(agent.context_compressor, "_last_summary_fallback_used", False)
@@ -2862,7 +2881,39 @@ def compress_context(
                 with aux_progress_hook(_progress_hook), aux_interrupt_protection(
                     cancel_event=_hard_cancel_event
                 ):
-                    compressed = compress_fn(messages, **compress_kwargs)
+                    _stage_controller = getattr(
+                        agent, "_context_safe_handoff_stage_controller", None
+                    )
+                    if _stage_controller is None:
+                        compressed = compress_fn(messages, **compress_kwargs)
+                    else:
+                        from gateway.context_safe_handoff import RecoveryStage
+                        _stage_result = _stage_controller.run(
+                            RecoveryStage.COMPRESSION,
+                            str(
+                                getattr(
+                                    agent,
+                                    "_context_safe_handoff_stage_owner",
+                                    agent.session_id or "compression",
+                                )
+                            ),
+                            queue_timeout_seconds=float(
+                                getattr(
+                                    agent,
+                                    "_context_safe_handoff_compression_queue_timeout",
+                                )
+                            ),
+                            checkpoint_durable=False,
+                            operation=lambda: compress_fn(
+                                messages, **compress_kwargs
+                            ),
+                        )
+                        if _stage_result.result is None:
+                            raise CompressionRecoveryRequired(
+                                _stage_result.decision,
+                                messages,
+                            )
+                        compressed = _stage_result.result
                     # Freeze a hard stop that arrived after the final provider
                     # attempt unwound but before this transaction can rotate
                     # session state.

@@ -6304,6 +6304,10 @@ This compaction should PRIORITISE preserving all information related to the focu
         self._last_aux_model_failure_model = None
         self._last_compress_aborted = False
         self._last_compression_made_progress = False
+        # [2026-08-07] chunked rolling 결과 — telemetry dict가 세션 회전/리셋으로 유실돼도
+        # 방출부(_emit_compression_attempt_telemetry)가 읽을 수 있는 내구 속성.
+        self._last_chunking = False
+        self._last_chunk_count = 0
         # NOTE: do NOT reset _last_summary_auth_failure or
         # _last_summary_network_failure here.  These flags are set by
         # _generate_summary() on a terminal failure and are already cleared on
@@ -6648,6 +6652,8 @@ This compaction should PRIORITISE preserving all information related to the focu
                 if len(_chunk_groups) > 1:
                     telemetry["chunking"] = True
                     telemetry["chunk_count"] = len(_chunk_groups)
+                    self._last_chunking = True
+                    self._last_chunk_count = len(_chunk_groups)
                     summary = None
                     _chunk_failed = False
                     for _gi, _group in enumerate(_chunk_groups, 1):
