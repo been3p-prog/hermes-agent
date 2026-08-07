@@ -3625,6 +3625,71 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         tail = content[-tail_chars:].lstrip() if tail_chars else ""
         return content[:head_chars].rstrip() + marker + tail
 
+    # [2026-08-07] Chunked rolling summarization — 8/5 HEMP에서 "미구현 적발"된 항목의 구현.
+    # 배경: 큰 압축 윈도우는 _bound_summary_input이 '중간을 통째로 버리고' 단일 호출했는데,
+    # ① 버려진 중간 = 정보 손실 ② 남은 페이로드도 커서 느린 폴백(GLM/로컬)이 무진행 타임아웃으로
+    # 잘림(8/7 스파이럴 실측: committed 4 vs aborted 14+). 처방: 턴 리스트를 토큰 예산 조각으로
+    # 나눠 _generate_summary를 순차 호출 — 그 함수는 이미 iterative-update(이전 요약+신규 병합)
+    # 머신이라 연속 호출 자체가 rolling refine이 된다(본체 무수정). 조각이 작으니 스트리밍이
+    # 빨라 무진행 오판이 사라지고, 로컬 qwen3(40k ctx)로도 어떤 크기든 무과금 처리 가능.
+    _CHUNK_INPUT_TOKENS_DEFAULT = 20_000   # 조각당 요약 입력 토큰 예산(rough estimate 기준)
+
+    @staticmethod
+    def _chunked_summary_settings() -> tuple[bool, int]:
+        """(enabled, chunk_input_tokens) — config.yaml compression 섹션에서 읽는다.
+
+        resolve_context_compression_timeouts와 동일 패턴: load_config()는 파일
+        (mtime, size) 캐시라 매 압축 시도마다 싼 비용으로 최신 설정을 반영한다.
+        chunked: false 또는 chunk_input_tokens <= 0 이면 비활성(레거시 단일샷 유지).
+        """
+        enabled = True
+        tokens = ContextCompressor._CHUNK_INPUT_TOKENS_DEFAULT
+        try:
+            from hermes_cli.config import load_config
+
+            raw = load_config()
+            cfg = raw.get("compression", {}) if isinstance(raw, dict) else {}
+            if isinstance(cfg, dict):
+                enabled = bool(cfg.get("chunked", True))
+                raw_tokens = cfg.get("chunk_input_tokens")
+                if raw_tokens is not None:
+                    tokens = int(raw_tokens)
+        except Exception:  # config 문제로 압축이 죽으면 안 됨 — 기본값 fail-open
+            pass
+        if tokens <= 0:
+            enabled = False
+        return enabled, tokens
+
+    def _split_turns_for_chunked_summary(
+        self, turns: List[Dict[str, Any]]
+    ) -> List[List[Dict[str, Any]]]:
+        """압축 윈도우 턴들을 조각당 ≤ chunk_input_tokens(rough) 그룹으로 순서 보존 분할.
+
+        비활성이거나 전체가 한 조각에 들어가면 [turns] (단일 그룹 = 레거시 경로).
+        개별 초대형 메시지는 홀로 한 그룹이 될 수 있다 — _serialize_for_summary의
+        메시지당 절단(_CONTENT_MAX)이 실제 페이로드를 추가로 바운드하므로 안전.
+        """
+        enabled, chunk_tokens = self._chunked_summary_settings()
+        if not enabled or not turns:
+            return [turns]
+        total = estimate_messages_tokens_rough(turns)
+        if total <= chunk_tokens:
+            return [turns]
+        groups: List[List[Dict[str, Any]]] = []
+        current: List[Dict[str, Any]] = []
+        current_tokens = 0
+        for message in turns:
+            m_tokens = estimate_messages_tokens_rough([message])
+            if current and current_tokens + m_tokens > chunk_tokens:
+                groups.append(current)
+                current = []
+                current_tokens = 0
+            current.append(message)
+            current_tokens += m_tokens
+        if current:
+            groups.append(current)
+        return groups
+
     def _fallback_to_main_for_compression(self, e: Exception, reason: str) -> None:
         """Switch from a separate ``summary_model`` back to the main model.
 
@@ -3997,22 +4062,31 @@ This compaction should PRIORITISE preserving all information related to the focu
             # aborts the summary and compression falls back to a degraded static
             # marker, losing the real handoff (#23975). Re-entrant: a main-model
             # retry (_generate_summary recursion) re-enters harmlessly.
+            # [2026-08-06] HEMP P1: 크로스세션 게이트 — 세션 간 동시 압축을
+            # 2슬롯+지터로 제한(8세션 스탬피드→RPM burst 429 방지). 대화
+            # 세션이 cron보다 먼저 슬롯을 잡는다. 게이트는 fail-open이며,
+            # 예외 시 with 탈출로 슬롯이 즉시 반환되므로 아래 recursion
+            # 재시도와 재진입 데드락이 없다.
+            from agent.compression_gate import compression_slot, priority_for_session
+
+            _gate_priority = priority_for_session(getattr(self, "_session_id", ""))
             _aux_call_start = time.monotonic()
-            try:
-                with aux_interrupt_protection():
-                    response = call_llm(**call_kwargs)
-            finally:
-                self._record_aux_compression_call(
-                    prompt_messages=call_kwargs["messages"],
-                    # Current main intentionally omits max_tokens from the aux
-                    # call (summary_budget is prompt-level guidance only) —
-                    # use .get() so the telemetry hook never breaks the call.
-                    max_tokens=call_kwargs.get("max_tokens"),
-                    duration_ms=int((time.monotonic() - _aux_call_start) * 1000),
-                    aux_provider=_aux_provider,
-                    aux_model=_aux_model,
-                    effective_aux_context=_aux_context,
-                )
+            with compression_slot(_gate_priority) as _gate_waited_s:
+                try:
+                    with aux_interrupt_protection():
+                        response = call_llm(**call_kwargs)
+                finally:
+                    self._record_aux_compression_call(
+                        prompt_messages=call_kwargs["messages"],
+                        # Current main intentionally omits max_tokens from the aux
+                        # call (summary_budget is prompt-level guidance only) —
+                        # use .get() so the telemetry hook never breaks the call.
+                        max_tokens=call_kwargs.get("max_tokens"),
+                        duration_ms=int((time.monotonic() - _aux_call_start) * 1000),
+                        aux_provider=_aux_provider,
+                        aux_model=_aux_model,
+                        effective_aux_context=_aux_context,
+                    )
             # ``_validate_llm_response`` only guarantees ``choices[0].message``
             # exists, not that it's an object with ``.content``. Some
             # OpenAI-compatible proxies / local backends return a dict- or
@@ -4063,6 +4137,23 @@ This compaction should PRIORITISE preserving all information related to the focu
             self._previous_summary = summary
             self._clear_compression_failure_cooldown()
             self._summary_model_fallen_back = False
+            # [2026-08-06] HEMP P1: 압축 통계 1줄 — NSM 판정(p95 완주시간,
+            # lane 사용, 게이트 대기)과 드롭 정책 튜닝의 원천 데이터.
+            # 내용 없는 계량만 남긴다 (content-free telemetry).
+            logger.info(
+                "compression_stats: session=%s priority=%d gate_wait_s=%.1f "
+                "call_s=%.1f in_chars=%d turns_summarized=%d summary_chars=%d "
+                "provider=%s model=%s",
+                getattr(self, "_session_id", "") or "?",
+                _gate_priority,
+                _gate_waited_s,
+                time.monotonic() - _aux_call_start,
+                len(content_to_summarize),
+                len(turns_to_summarize),
+                len(summary),
+                _aux_provider or self.provider or "auto",
+                _aux_model or self.summary_model or self.model or "?",
+            )
             self._last_summary_error = None
             self._last_summary_auth_failure = False
             self._last_summary_network_failure = False
@@ -6546,11 +6637,56 @@ This compaction should PRIORITISE preserving all information related to the focu
             # for it when a summary will actually be generated.
             summary_focus_topic = focus_topic or self._derive_auto_focus_topic(messages)
             try:
-                summary = self._generate_summary(
-                    turns_to_summarize,
-                    focus_topic=summary_focus_topic,
-                    memory_context=memory_context,
-                )
+                # [2026-08-07] Chunked rolling summarization — 윈도우가 조각 예산을
+                # 넘으면 그룹별 순차 _generate_summary 호출. 각 성공이
+                # _previous_summary를 갱신하므로 다음 호출이 자동으로 iterative-
+                # update(rolling refine)가 된다. 조각 실패 시 레거시 단일샷
+                # (_bound_summary_input 중간 생략)으로 1회 폴백 — 기존 동작보다
+                # 나빠지지 않는다. abort/취소 시 상태 복원은 기존 스냅샷 기계
+                # (_snapshot_compressor_attempt_state)가 롤링 진행분까지 되돌린다.
+                _chunk_groups = self._split_turns_for_chunked_summary(turns_to_summarize)
+                if len(_chunk_groups) > 1:
+                    telemetry["chunking"] = True
+                    telemetry["chunk_count"] = len(_chunk_groups)
+                    summary = None
+                    _chunk_failed = False
+                    for _gi, _group in enumerate(_chunk_groups, 1):
+                        if not self.quiet_mode:
+                            logger.info(
+                                "Chunked compression: rolling summary %d/%d "
+                                "(%d turns, ~%d tokens)",
+                                _gi, len(_chunk_groups), len(_group),
+                                estimate_messages_tokens_rough(_group),
+                            )
+                        _rolled = self._generate_summary(
+                            _group,
+                            focus_topic=summary_focus_topic,
+                            memory_context=memory_context,
+                        )
+                        if _rolled is None:
+                            _chunk_failed = True
+                            telemetry["failure_class"] = (
+                                telemetry.get("failure_class") or "chunk_roll_failed"
+                            )
+                            break
+                        summary = _rolled
+                    if _chunk_failed:
+                        if not self.quiet_mode:
+                            logger.warning(
+                                "Chunked compression failed mid-roll — falling back "
+                                "to legacy single-shot bounded summary",
+                            )
+                        summary = self._generate_summary(
+                            turns_to_summarize,
+                            focus_topic=summary_focus_topic,
+                            memory_context=memory_context,
+                        )
+                else:
+                    summary = self._generate_summary(
+                        turns_to_summarize,
+                        focus_topic=summary_focus_topic,
+                        memory_context=memory_context,
+                    )
             except AuxiliaryExplicitCancellation:
                 # Explicit cancellation is a true no-op. Restore state mutated by
                 # the resume/handoff self-heal scan before the exception escapes to
