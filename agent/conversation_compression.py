@@ -52,6 +52,7 @@ thread, not the conversation thread. Extension authors must assume:
 from __future__ import annotations
 
 import concurrent.futures
+import asyncio
 import copy
 import inspect
 import json
@@ -62,6 +63,7 @@ import tempfile
 import time
 import uuid
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -756,6 +758,55 @@ def _try_admit_compression_job() -> bool:
         return True
 
 
+# ── [2026-08-08] forced-commit-window: same-session singleflight (DIAG §6.2) ──
+# DB lease만으로는 부족하다: timeout host가 lease를 풀어도 detached worker는
+# 살아 있고, 그 사이 시작된 두 번째 auto worker와 겹쳐 쿼터를 이중으로 태웠다
+# (8/7 실측: 18:06~18:29 vs 18:14~18:21 동일 세션 동시 시도). 프로세스 내
+# 레지스트리로 "세션당 살아있는 compression fence 1개"를 강제한다. 값은 해당
+# 시도의 fence — 소유 fence의 재진입(wrapper→compress_context)은 통과시키고,
+# forced emergency owner는 이전 fence를 취소(obsolete)하고 자리를 뺏는다.
+_session_compression_registry: dict = {}
+_session_compression_registry_lock = threading.Lock()
+
+
+def _register_session_compression(
+    session_id: Optional[str],
+    fence: "CompressionCommitFence",
+    *,
+    forced: bool = False,
+) -> tuple[bool, Optional["CompressionCommitFence"]]:
+    """Try to make ``fence`` the session's single live compression attempt.
+
+    Returns ``(registered, obsoleted_fence)``. ``registered=False`` means an
+    earlier attempt is still live and this one must no-op (zero LLM calls).
+    A ``forced=True`` caller always wins: the previous fence is returned so
+    the caller can cancel/obsolete it, and the registry now points at us.
+    Re-entry with the SAME fence object is idempotent (returns ``True``).
+    """
+    if not session_id:
+        return True, None  # 세션 불명 호출(레거시/테스트)은 기존 동작 유지
+    with _session_compression_registry_lock:
+        current = _session_compression_registry.get(session_id)
+        if current is None or current is fence:
+            _session_compression_registry[session_id] = fence
+            return True, None
+        if forced:
+            _session_compression_registry[session_id] = fence
+            return True, current
+        return False, None
+
+
+def _unregister_session_compression(
+    session_id: Optional[str], fence: "CompressionCommitFence"
+) -> None:
+    """Release the singleflight slot — only if we still own it (no ABA)."""
+    if not session_id:
+        return
+    with _session_compression_registry_lock:
+        if _session_compression_registry.get(session_id) is fence:
+            _session_compression_registry.pop(session_id, None)
+
+
 def _release_compression_admission(_future=None) -> None:
     """Free an admission slot (future done-callback or failed submit)."""
     global _compress_admitted_count
@@ -838,6 +889,8 @@ def run_compress_context_with_progress_timeout(
     on_commit_overrun: Optional[Callable[[float, float], None]] = None,
     fence: Optional[CompressionCommitFence] = None,
     telemetry_agent: Any = None,
+    forced: bool = False,
+    session_id: Optional[str] = None,
 ) -> Tuple[list, str]:
     """Run ``worker(fence)`` under a sync progress-aware timeout.
 
@@ -883,6 +936,52 @@ def run_compress_context_with_progress_timeout(
     fence = fence if fence is not None else CompressionCommitFence()
     ceiling = max(float(total_ceiling_seconds), float(idle_timeout_seconds))
     idle = float(idle_timeout_seconds)
+
+    def _resolve_session_id() -> Optional[str]:
+        if session_id:
+            return session_id
+        return getattr(telemetry_agent, "session_id", None) or None
+
+    _sf_session = _resolve_session_id()
+
+    # [2026-08-08] singleflight (DIAG §6.2): 같은 세션의 살아있는 시도가 있으면
+    # 이 시도는 워커를 만들지 않고 즉시 no-op — 중복 쿼터 소모 금지.
+    registered, obsoleted = _register_session_compression(
+        _sf_session, fence, forced=forced
+    )
+    if not registered:
+        logger.info(
+            "Context compression singleflight: session %s already has a live "
+            "attempt — skipping this one (zero provider calls).",
+            _sf_session,
+        )
+        if telemetry_agent is not None:
+            _emit_compression_attempt_telemetry(
+                telemetry_agent,
+                started_at=time.monotonic(),
+                commit_status="aborted",
+                split_status="aborted",
+                failure_class="singleflight_duplicate",
+            )
+        return messages, _resolve_fallback_prompt()
+    if obsoleted is not None:
+        # forced emergency owner가 자리를 뺏었다 — 이전 워커는 obsolete: 커밋
+        # admission을 철회해 좀비의 late commit을 봉쇄한다 (락 없는 revoke).
+        try:
+            obsoleted.revoke_commit_admission()
+        except Exception:
+            logger.debug("failed to obsolete previous compression fence", exc_info=True)
+
+    if forced:
+        # [2026-08-08] threshold×1.5 emergency 창 (DIAG §5): 포화 preflight로
+        # 물러나지 않는다. 소유자는 FOREGROUND에서 인라인으로 완주한다 —
+        # executor 큐/admission과 무관하게 정확히 이 스레드가 압축을 끝내거나
+        # 명시적으로 실패한다. (aux 스트림 자체 타임아웃이 하한 방어선.)
+        try:
+            return worker(fence)
+        finally:
+            _unregister_session_compression(_sf_session, fence)
+
     # Sync mirror of gateway session-hygiene's run_in_executor(None, ...) +
     # wait_for loop (gateway/run.py): offload compress_context onto the shared
     # daemon pool, poll with an inactivity budget + total ceiling, then
@@ -896,6 +995,7 @@ def run_compress_context_with_progress_timeout(
     # without starting and stay eligible to run as a stale cancelled job when
     # a worker recovers. Fail fast: continue without compression this cycle.
     if not _try_admit_compression_job():
+        _unregister_session_compression(_sf_session, fence)
         logger.warning(
             "Context compression pool saturated (%d workers busy) — "
             "refusing new compression this cycle and continuing without "
@@ -937,8 +1037,14 @@ def run_compress_context_with_progress_timeout(
         )
     except BaseException:
         _release_compression_admission()
+        _unregister_session_compression(_sf_session, fence)
         raise
     future.add_done_callback(_release_compression_admission)
+    # 싱글플라이트 슬롯은 host 반환이 아니라 WORKER 종료에 묶인다 — detached
+    # 좀비가 살아있는 동안 같은 세션의 새 auto 시도는 계속 no-op 되어야 한다.
+    future.add_done_callback(
+        lambda _f: _unregister_session_compression(_sf_session, fence)
+    )
     wait_started = time.monotonic()
     # F2: EVERY host unwind (KeyboardInterrupt, task cancellation, unexpected
     # exception while waiting) must revoke future commit admission before the
@@ -1160,6 +1266,50 @@ def _session_was_rotated_by_compression(session_db: Any, session_id: str) -> boo
     )
 
 
+# [2026-08-08] telemetry exactly-once (DIAG §6.4): 동일 attempt의 terminal
+# 텔레메트리가 3회 재방출된 실측(8/7 20:20/20:33/20:42 동일 duration) 재발 방지.
+# bounded latch — 오래된 id는 밀려나며, 같은 id의 두 번째 terminal 방출은 무음.
+_TELEMETRY_LATCH_MAX = 512
+_emitted_attempt_ids: "OrderedDict[str, None]" = OrderedDict()
+_emitted_attempt_ids_lock = threading.Lock()
+# preflight 실패 클래스: 실제 attempt(요약 시도)가 시작되지 않은 채 물러난
+# 경우 — 이전 attempt의 payload/attempt_id를 재사용하면 안 된다 (8/7 실측:
+# pool_saturated가 직전 attempt의 aux payload+id를 그대로 되풀이).
+_PREFLIGHT_FAILURE_CLASSES = frozenset(
+    {"pool_saturated", "singleflight_duplicate"}
+)
+
+
+def _latch_attempt_id(attempt_id: str) -> bool:
+    """Return True exactly once per attempt id (bounded memory)."""
+    with _emitted_attempt_ids_lock:
+        if attempt_id in _emitted_attempt_ids:
+            return False
+        _emitted_attempt_ids[attempt_id] = None
+        while len(_emitted_attempt_ids) > _TELEMETRY_LATCH_MAX:
+            _emitted_attempt_ids.popitem(last=False)
+        return True
+
+
+def _record_fence_cancel_backoff(agent: Any) -> None:
+    """[2026-08-08] fence-cancel 백오프 (DIAG §6.5).
+
+    커밋 경계에서 fence 취소로 버려진 시도 직후, 같은 세션이 즉시 새 LLM
+    attempt를 만들며 백투백으로 쿼터를 태우던 패턴(8/7 실측: 17:36→17:48→
+    17:53→17:58 연속)을 기존 타임아웃 쿨다운 사다리(60/300/900s, durable)
+    재사용으로 끊는다. forced 창 소유자는 백오프를 무시한다.
+    """
+    try:
+        compressor = agent.context_compressor
+        if getattr(compressor, "_forced_commit_window", False):
+            return
+        recorder = getattr(compressor, "record_timeout_failure", None)
+        if callable(recorder):
+            recorder("commit_fence_cancelled")
+    except Exception:
+        logger.debug("fence-cancel backoff record failed", exc_info=True)
+
+
 def _emit_compression_attempt_telemetry(
     agent: Any,
     *,
@@ -1168,8 +1318,31 @@ def _emit_compression_attempt_telemetry(
     split_status: str,
     failure_class: str | None = None,
 ) -> None:
-    """Emit one content-free JSON log line for a compression attempt."""
+    """Emit one content-free JSON log line for a compression attempt.
+
+    Exactly-once per attempt id; preflight refusals (``pool_saturated`` 류)
+    mint a FRESH id and never copy the previous attempt's payload.
+    """
     try:
+        if failure_class in _PREFLIGHT_FAILURE_CLASSES:
+            payload = {
+                "event": "compression_attempt",
+                "attempt_id": uuid.uuid4().hex,
+                "session_id": getattr(agent, "session_id", "") or "",
+                "total_duration_ms": int((time.monotonic() - started_at) * 1000),
+                "commit_status": commit_status,
+                "split_status": split_status,
+                "failure_class": failure_class,
+                "chunking": False,
+                "chunk_count": 0,
+                "fallback_used": False,
+            }
+            if _latch_attempt_id(str(payload["attempt_id"])):
+                logger.info(
+                    "context compression attempt telemetry: %s",
+                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                )
+            return
         telemetry = getattr(agent.context_compressor, "_last_compression_telemetry", None)
         if not isinstance(telemetry, dict):
             telemetry = {}
@@ -1182,6 +1355,12 @@ def _emit_compression_attempt_telemetry(
         payload["split_status"] = split_status
         if failure_class:
             payload["failure_class"] = failure_class
+        if not _latch_attempt_id(str(payload.get("attempt_id", ""))):
+            logger.debug(
+                "suppressing duplicate compression telemetry for attempt %s",
+                payload.get("attempt_id"),
+            )
+            return
         # [2026-08-07] chunked rolling — telemetry dict가 회전/리셋으로 비어도 압축기의 내구
         # 속성에서 실제 청킹 결과를 회수한다(16:22 실측: 3조각 롤링 성공이 chunking:false로 방출된 버그).
         payload.setdefault(
@@ -2177,6 +2356,7 @@ def compress_context(
     force: bool = False,
     defer_context_engine_notification: bool = False,
     commit_fence: Optional[CompressionCommitFence] = None,
+    forced_commit_window: bool = False,
 ) -> Tuple[list, str]:
     """Compress conversation context and split the session in SQLite.
 
@@ -2199,6 +2379,11 @@ def compress_context(
         commit_fence: Optional cooperative fence for executor callers that
             may time out. It prevents a late worker from mutating session state
             after its caller has moved on.
+        forced_commit_window: [2026-08-08] threshold×1.5 emergency owner
+            (DIAG_20260808 §5). Bypasses the summary-failure cooldown and
+            fence-cancel backoff, and rides the compression gate's forced
+            queue-front mode. Reserved for callers that HOLD the turn until
+            this commit lands — never for ordinary auto-compress.
 
     Returns:
         ``(compressed_messages, new_system_prompt)`` tuple.  When
@@ -2210,6 +2395,16 @@ def compress_context(
     _compressor_attempt_snapshot = _snapshot_compressor_attempt_state(
         agent.context_compressor
     )
+    # [2026-08-08] forced 신호는 매 호출 entry에서 무조건 재설정한다 — 이전
+    # 강제 시도가 어떤 경로로 빠져나갔든 다음 일반 시도가 값을 자가 치유하므로
+    # 모든 early-return에 clear를 심을 필요가 없다 (summary 단계의 소비자:
+    # 게이트 forced 모드 · _generate_summary 쿨다운 스킵 · fence-cancel 백오프).
+    try:
+        agent.context_compressor._forced_commit_window = bool(forced_commit_window)
+    except Exception:
+        pass
+    if forced_commit_window:
+        force = True  # 강제 창은 쿨다운 스킵과 임계 강제를 겸한다
     _durable_cooldown_authoritative: Optional[bool] = None
     _durable_cooldown_state: Optional[dict[str, Any]] = None
     if (
@@ -2477,6 +2672,7 @@ def compress_context(
                     _existing_sp = getattr(agent, "_cached_system_prompt", None)
                     if not _existing_sp:
                         _existing_sp = agent._build_system_prompt(system_message)
+                    _record_fence_cancel_backoff(agent)
                     _emit_compression_attempt_telemetry(
                         agent,
                         started_at=_attempt_started_at,
@@ -2622,6 +2818,7 @@ def compress_context(
             _existing_sp = getattr(agent, "_cached_system_prompt", None)
             if not _existing_sp:
                 _existing_sp = agent._build_system_prompt(system_message)
+            _record_fence_cancel_backoff(agent)
             _emit_compression_attempt_telemetry(
                 agent,
                 started_at=_attempt_started_at,
@@ -2861,12 +3058,39 @@ def compress_context(
                 agent.context_compressor._compression_cancelled_check = (
                     lambda: commit_fence.is_cancelled
                 )
+                # [2026-08-08] forced-commit-window: 게이트 대기도 fence 진행으로
+                # 틱한다 — 100~180s 슬롯 대기가 hygiene의 30s idle 예산에
+                # "무진전 → 취소"로 읽히던 근본 불일치(DIAG §2) 수리.
+                agent.context_compressor._compression_progress_tick = (
+                    commit_fence.touch_progress
+                )
             except Exception:
                 pass
         # Incoming-message interrupts and active-turn redirects must not tear an
         # atomic summary in half (#23975). Explicit stop surfaces set a separate
         # Event atomically; never infer cause from the racy message fields.
         _hard_cancel_event = getattr(agent, "_hard_interrupt_requested", None)
+        # [2026-08-08] CAS §4-1: 요약 시작 직전의 ACTIVE prefix를 스냅샷한다.
+        # 커밋은 이 스냅샷이 그대로일 때만 admit되고(§4-4), 스냅샷 이후 붙은
+        # 라이브 suffix는 요약 뒤에 byte-identical로 보존된다(§4-5). 캡처
+        # 실패는 레거시(무검증 archive_and_compact) 커밋으로 자연 강등된다.
+        # 주의: 이 시점의 snap_max는 "요약 대상의 하한"이다 — 진짜 파티션
+        # 경계는 archive_and_compact_cas의 BEGIN IMMEDIATE 재검증이 정한다
+        # (리뷰 H1: 스냅샷~디스패치 사이 append는 suffix로 분류·보존되고,
+        # 짝 깨짐이면 CAS가 커밋을 거부한다).
+        _cas_snapshot = None
+        _cas_capture = getattr(
+            getattr(agent, "_session_db", None), "capture_compaction_snapshot", None
+        )
+        if (
+            callable(_cas_capture)
+            and not asyncio.iscoroutinefunction(_cas_capture)
+            and getattr(agent, "session_id", None)
+        ):
+            try:
+                _cas_snapshot = _cas_capture(agent.session_id)
+            except Exception:
+                logger.debug("compaction snapshot capture failed", exc_info=True)
         try:
             # F6: never start expensive summary work for an already-cancelled
             # fence (a stale queued job admitted after host departure).
@@ -2926,8 +3150,13 @@ def compress_context(
             if commit_fence is not None:
                 try:
                     agent.context_compressor._compression_cancelled_check = None
+                    agent.context_compressor._compression_progress_tick = None
                 except Exception:
                     pass
+            try:
+                agent.context_compressor._forced_commit_window = False
+            except Exception:
+                pass
     except AuxiliaryExplicitCancellation:
         try:
             _restore_compressor_attempt_state(
@@ -3110,6 +3339,7 @@ def compress_context(
                 _existing_sp = getattr(agent, "_cached_system_prompt", None)
                 if not _existing_sp:
                     _existing_sp = agent._build_system_prompt(system_message)
+                _record_fence_cancel_backoff(agent)
                 _emit_compression_attempt_telemetry(
                     agent,
                     started_at=_attempt_started_at,
@@ -3269,13 +3499,36 @@ def compress_context(
                         PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY,
                     )
 
-                    agent._session_db.archive_and_compact(
-                        agent.session_id,
-                        compressed,
-                        model_config_patch={
-                            PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None,
-                        },
+                    # [2026-08-08] CAS 커밋 (DIAG §4): 스냅샷이 있으면 prefix
+                    # 검증형으로 커밋한다 — 요약된 구간이 변했으면
+                    # CompactionSnapshotMismatch가 이 try의 기존 실패 경로
+                    # (안전 no-op abort)를 타고, 스냅샷 이후 suffix는 요약
+                    # 뒤로 보존된다. 스냅샷/신규 API가 없으면 레거시 그대로.
+                    _cas_commit = getattr(
+                        agent._session_db, "archive_and_compact_cas", None
                     )
+                    # AsyncSessionDB류 래퍼는 어떤 이름이든 async 프록시를
+                    # 만들어 callable 검사를 통과한다 — 동기 호출 시 코루틴만
+                    # 반환돼 커밋이 조용히 증발하므로 명시 차단 (리뷰 H2).
+                    if asyncio.iscoroutinefunction(_cas_commit):
+                        _cas_commit = None
+                    if _cas_snapshot is not None and callable(_cas_commit):
+                        _cas_commit(
+                            agent.session_id,
+                            compressed,
+                            snapshot=_cas_snapshot,
+                            model_config_patch={
+                                PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None,
+                            },
+                        )
+                    else:
+                        agent._session_db.archive_and_compact(
+                            agent.session_id,
+                            compressed,
+                            model_config_patch={
+                                PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None,
+                            },
+                        )
                     split_status = "in_place_committed"
                     # Reset the flush identity set so the next turn's appends are
                     # diffed against the COMPACTED transcript: the compacted dicts

@@ -7357,6 +7357,7 @@ class AIAgent:
         force: bool = False,
         defer_context_engine_notification: bool = False,
         commit_fence=None,
+        forced_commit_window: bool = False,
     ) -> tuple:
         """Forwarder — see ``agent.conversation_compression.compress_context``.
 
@@ -7424,6 +7425,7 @@ class AIAgent:
                         defer_context_engine_notification
                     ),
                     commit_fence=fence,
+                    forced_commit_window=forced_commit_window,
                 )
 
             # Callers that already own a progress-aware wait (gateway session
@@ -7550,6 +7552,8 @@ class AIAgent:
                 on_commit_overrun=_on_commit_overrun,
                 fence=active_fence,
                 telemetry_agent=self,
+                forced=forced_commit_window,
+                session_id=getattr(self, "session_id", None),
             )
             # compress_context ran on a daemon pool worker thread; the session
             # id rotation updated hermes_logging._session_context (a

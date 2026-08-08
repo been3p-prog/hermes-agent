@@ -5158,6 +5158,50 @@ def run_conversation(
                         _retry.restart_with_compressed_messages = True
                         break
                     else:
+                        # [2026-08-08] forced commit window (DIAG_20260808 §5):
+                        # exhaustion을 선언하기 전에 정확히 1회, 쿨다운·풀 포화·
+                        # 게이트 no-op을 모두 우회하는 FOREGROUND 강제 압축을
+                        # 시도한다. 8/8 11:49/12:04 하드리셋은 둘 다 이 지점
+                        # 직전의 no-op 연쇄(pool_saturated·cooldown)가 원인 —
+                        # 임계 2배 세션이 압축 0회로 절벽에 떨어졌다.
+                        _forced_len_before = len(messages)
+                        _forced_tokens_before = new_tokens
+                        logger.warning(
+                            "%sForced commit window: last-resort foreground "
+                            "compression before declaring exhaustion (~%s tokens)",
+                            agent.log_prefix, f"{new_tokens:,}",
+                        )
+                        try:
+                            messages, active_system_prompt = agent._compress_context(
+                                messages, system_message,
+                                approx_tokens=new_tokens,
+                                task_id=effective_task_id,
+                                forced_commit_window=True,
+                            )
+                        except Exception:
+                            logger.error(
+                                "%sForced commit window compression raised — "
+                                "falling through to exhaustion handling",
+                                agent.log_prefix, exc_info=True,
+                            )
+                        else:
+                            conversation_history = conversation_history_after_compression(
+                                agent, messages, conversation_history
+                            )
+                            new_tokens = estimate_messages_tokens_rough(messages)
+                            approx_tokens = new_tokens
+                        if len(messages) < _forced_len_before or (
+                            new_tokens > 0
+                            and new_tokens < _forced_tokens_before * 0.95
+                        ):
+                            agent._buffer_status(
+                                COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(
+                                    before=_forced_tokens_before, after=new_tokens
+                                )
+                            )
+                            time.sleep(2)
+                            _retry.restart_with_compressed_messages = True
+                            break
                         # Can't compress further and already at minimum tier
                         agent._flush_status_buffer()
                         agent._vprint(f"{agent.log_prefix}❌ Context length exceeded and cannot compress further.", force=True)

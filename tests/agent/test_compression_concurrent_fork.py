@@ -1656,13 +1656,22 @@ def test_hard_stop_waits_for_commit_already_admitted(tmp_path: Path) -> None:
     allow_commit = threading.Event()
     stop_returned = threading.Event()
     original_archive = db.archive_and_compact
+    # [2026-08-08] in-place 커밋은 이제 CAS 우선(archive_and_compact_cas) —
+    # 두 표면 모두 막아야 커밋 admission 경계를 결정론적으로 잡는다.
+    original_archive_cas = db.archive_and_compact_cas
 
     def _blocked_archive(*args, **kwargs):
         commit_started.set()
         assert allow_commit.wait(timeout=5)
         return original_archive(*args, **kwargs)
 
+    def _blocked_archive_cas(*args, **kwargs):
+        commit_started.set()
+        assert allow_commit.wait(timeout=5)
+        return original_archive_cas(*args, **kwargs)
+
     db.archive_and_compact = _blocked_archive
+    db.archive_and_compact_cas = _blocked_archive_cas
     agent.context_compressor.compress.side_effect = lambda *_a, **_kw: [
         {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
         {"role": "user", "content": "tail"},

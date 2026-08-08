@@ -16,6 +16,7 @@ Improvements over v2:
   - Richer tool call/result detail in summarizer input
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -3746,11 +3747,21 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         """
         now = time.monotonic()
         if now < self._summary_failure_cooldown_until:
-            logger.debug(
-                "Skipping context summary during cooldown (%.0fs remaining)",
-                self._summary_failure_cooldown_until - now,
-            )
-            return None
+            # [2026-08-08] threshold×1.5 forced 창은 쿨다운을 무시한다 — 절벽
+            # 직전 세션이 백오프 때문에 압축을 건너뛰다 하드리셋되던 역효과
+            # 차단 (DIAG §3.4: 400k+ 세션이 cooldown으로 스킵 → overflow).
+            if getattr(self, "_forced_commit_window", False):
+                logger.info(
+                    "Forced commit window: overriding summary-failure cooldown "
+                    "(%.0fs remaining) for an emergency compaction.",
+                    self._summary_failure_cooldown_until - now,
+                )
+            else:
+                logger.debug(
+                    "Skipping context summary during cooldown (%.0fs remaining)",
+                    self._summary_failure_cooldown_until - now,
+                )
+                return None
 
         # Strict-redact prompt inputs that bypass _serialize_for_summary:
         # a manual `/compress <focus>` string, and a previous summary that
@@ -4064,14 +4075,74 @@ This compaction should PRIORITISE preserving all information related to the focu
             # retry (_generate_summary recursion) re-enters harmlessly.
             # [2026-08-06] HEMP P1: 크로스세션 게이트 — 세션 간 동시 압축을
             # 2슬롯+지터로 제한(8세션 스탬피드→RPM burst 429 방지). 대화
-            # 세션이 cron보다 먼저 슬롯을 잡는다. 게이트는 fail-open이며,
-            # 예외 시 with 탈출로 슬롯이 즉시 반환되므로 아래 recursion
-            # 재시도와 재진입 데드락이 없다.
-            from agent.compression_gate import compression_slot, priority_for_session
+            # 세션이 cron보다 먼저 슬롯을 잡는다.
+            # [2026-08-08] forced-commit-window (DIAG §3.1·§3.2·§6.1):
+            #   · cancel_check — fence-cancel된 좀비가 슬롯 대기/획득 후에도
+            #     provider를 호출하며 쿼터를 태우던 경로를 LLM 호출 0회로 차단.
+            #   · progress_cb — 게이트 대기(100~180s)를 fence 진행으로 틱해
+            #     hygiene 30s idle 오판(→ 취소 연쇄)을 제거.
+            #   · fail-open 폐지 — 슬롯 타임아웃은 CompressionSlotDeferred로
+            #     provider 호출 없이 물러난다. 취소/연기 모두 검증된 취소
+            #     채널(AuxiliaryExplicitCancellation, BaseException 계열이라
+            #     폴백 사다리가 재시도하지 않음)로 상승시킨다.
+            from agent.compression_gate import (
+                CompressionSlotCancelled,
+                CompressionSlotDeferred,
+                compression_slot,
+                priority_for_session,
+            )
 
+            _cancel_probe = getattr(self, "_compression_cancelled_check", None)
+
+            def _fence_cancelled() -> bool:
+                try:
+                    return bool(_cancel_probe and _cancel_probe())
+                except Exception:
+                    return False
+
+            _progress_tick = getattr(self, "_compression_progress_tick", None)
+            _gate_forced = bool(getattr(self, "_forced_commit_window", False))
             _gate_priority = priority_for_session(getattr(self, "_session_id", ""))
+            if _fence_cancelled():
+                logger.info(
+                    "Compression summary call skipped: fence already cancelled "
+                    "before gate entry (zero provider calls)."
+                )
+                raise AuxiliaryExplicitCancellation()
             _aux_call_start = time.monotonic()
-            with compression_slot(_gate_priority) as _gate_waited_s:
+            try:
+                _gate_cm = compression_slot(
+                    _gate_priority,
+                    cancel_check=_fence_cancelled,
+                    progress_cb=_progress_tick if callable(_progress_tick) else None,
+                    forced=_gate_forced,
+                )
+            except TypeError:
+                # 구버전 게이트(핫스왑/부분 배포)와의 방어적 호환.
+                _gate_cm = compression_slot(_gate_priority)
+            try:
+                _gate_waited_s = _gate_cm.__enter__()
+            except CompressionSlotCancelled:
+                logger.info(
+                    "Compression summary call cancelled while waiting for a "
+                    "gate slot (zero provider calls)."
+                )
+                raise AuxiliaryExplicitCancellation()
+            except CompressionSlotDeferred:
+                logger.warning(
+                    "Compression gate deferred this summary call (no slot, no "
+                    "fail-open) — aborting the attempt without provider calls."
+                )
+                raise AuxiliaryExplicitCancellation()
+            with contextlib.ExitStack() as _gate_stack:
+                _gate_stack.push(_gate_cm)
+                # 슬롯 획득과 provider 호출 사이의 취소 레이스 최종 차단.
+                if _fence_cancelled():
+                    logger.info(
+                        "Compression summary call cancelled right before "
+                        "provider dispatch (zero provider calls)."
+                    )
+                    raise AuxiliaryExplicitCancellation()
                 try:
                     with aux_interrupt_protection():
                         response = call_llm(**call_kwargs)

@@ -16835,6 +16835,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _hyg_timeout_seconds = 30.0
             _hyg_total_ceiling_seconds = 600.0
             _hyg_failure_cooldown_seconds = 300.0
+            _hyg_forced_window_multiplier = 1.5
             _hyg_config_context_length = None
             _hyg_provider = None
             _hyg_base_url = None
@@ -16907,6 +16908,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 _parsed = float(_raw_cooldown)
                                 if _parsed >= 0:
                                     _hyg_failure_cooldown_seconds = _parsed
+                            except (TypeError, ValueError):
+                                pass
+                        # [2026-08-08] forced commit window 배수 (기본 1.5).
+                        # 0 이하 = 비활성 (테스트/운영 오프스위치).
+                        _raw_forced_mult = _comp_cfg.get(
+                            "hygiene_forced_window_multiplier"
+                        )
+                        if _raw_forced_mult is not None:
+                            try:
+                                _parsed = float(_raw_forced_mult)
+                                # 0 이하 = 비활성. 양수는 1.0 미만이면 임계
+                                # 미만 세션까지 emergency로 만드는 오설정이라
+                                # 1.0으로 하한 클램프한다 (리뷰 L3).
+                                _hyg_forced_window_multiplier = (
+                                    0.0 if _parsed <= 0 else max(_parsed, 1.0)
+                                )
                             except (TypeError, ValueError):
                                 pass
 
@@ -17018,6 +17035,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _approx_tokens >= _compress_token_threshold
                     or _msg_count >= _HARD_MSG_LIMIT
                 )
+                # [2026-08-08] forced commit window (DIAG_20260808 §5): 임계
+                # 1.5배를 넘긴 세션은 emergency — 쿨다운/포화 no-op에 밀려
+                # 압축 없이 계속 자라다 하드리셋되던 경로(8/8 11:49 461k,
+                # 12:04 463k 실측)를 차단한다. emergency는 이 hygiene 대기가
+                # 커밋을 끝낼 때까지 idle-cancel 없이(ceiling만) 붙잡는다.
+                _hyg_emergency = (
+                    _hyg_forced_window_multiplier > 0
+                    and _compress_token_threshold > 0
+                    and _approx_tokens
+                    >= _compress_token_threshold * _hyg_forced_window_multiplier
+                )
 
                 if _needs_compress:
                     # Use the persistent DB-backed cooldown (same as the
@@ -17035,13 +17063,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             except Exception:
                                 _cooldown_state = None
                             if _cooldown_state and _cooldown_state.get("remaining_seconds", 0) > 0:
-                                logger.info(
-                                    "Session hygiene: skipping compression for %s; "
-                                    "previous failure cooldown active for %.1fs",
-                                    session_entry.session_id,
-                                    _cooldown_state["remaining_seconds"],
-                                )
-                                _needs_compress = False
+                                if _hyg_emergency:
+                                    logger.warning(
+                                        "Session hygiene: forced commit window for %s "
+                                        "(~%s tokens ≥ 1.5× threshold %s) — overriding "
+                                        "failure cooldown (%.1fs remaining)",
+                                        session_entry.session_id,
+                                        f"{_approx_tokens:,}",
+                                        f"{_compress_token_threshold:,}",
+                                        _cooldown_state["remaining_seconds"],
+                                    )
+                                else:
+                                    logger.info(
+                                        "Session hygiene: skipping compression for %s; "
+                                        "previous failure cooldown active for %.1fs",
+                                        session_entry.session_id,
+                                        _cooldown_state["remaining_seconds"],
+                                    )
+                                    _needs_compress = False
 
                 if _needs_compress:
                     logger.info(
@@ -17143,12 +17182,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                                     loop = asyncio.get_running_loop()
                                     _hyg_commit_fence = CompressionCommitFence()
+                                    # [2026-08-08] emergency는 idle-cancel 없이
+                                    # ceiling까지 기다린다 — 게이트 대기가 이제
+                                    # fence progress로 틱되므로(compressor 배선)
+                                    # 평시 30s idle 오판도 함께 사라졌다.
+                                    _hyg_effective_idle = (
+                                        _hyg_total_ceiling_seconds
+                                        if _hyg_emergency else _hyg_timeout_seconds
+                                    )
+                                    if _hyg_emergency:
+                                        logger.warning(
+                                            "Session hygiene: FORCED commit window for "
+                                            "session %s (~%s tokens, threshold %s) — "
+                                            "holding the turn until this compaction "
+                                            "commits (ceiling %.0fs)",
+                                            session_entry.session_id,
+                                            f"{_approx_tokens:,}",
+                                            f"{_compress_token_threshold:,}",
+                                            _hyg_total_ceiling_seconds,
+                                        )
                                     _hyg_future = loop.run_in_executor(
                                         None,
                                         lambda: _hyg_agent._compress_context(
                                             _hyg_msgs, "",
                                             approx_tokens=_approx_tokens,
                                             commit_fence=_hyg_commit_fence,
+                                            forced_commit_window=_hyg_emergency,
                                         ),
                                     )
                                     try:
@@ -17171,7 +17230,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             # otherwise silence can approach 2x
                                             # the configured timeout.
                                             _slice = max(
-                                                _hyg_timeout_seconds
+                                                _hyg_effective_idle
                                                 - _hyg_commit_fence.seconds_since_progress(),
                                                 0.005,
                                             )
@@ -17185,7 +17244,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                                 _hyg_waited = time.monotonic() - _hyg_wait_started
                                                 _idle = _hyg_commit_fence.seconds_since_progress()
                                                 if (
-                                                    _idle < _hyg_timeout_seconds
+                                                    _idle < _hyg_effective_idle
                                                     and _hyg_waited < _hyg_total_ceiling_seconds
                                                 ):
                                                     logger.info(

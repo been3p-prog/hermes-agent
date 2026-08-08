@@ -540,6 +540,10 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
         "  enabled: true\n"
         "  hygiene_timeout_seconds: 0.01\n"
         "  hygiene_failure_cooldown_seconds: 120\n"
+        # [2026-08-08] 이 테스트의 계약은 NON-emergency 타임아웃 경로다.
+        # 축소 임계에서는 어떤 픽스처든 1.5배를 넘겨 forced 창(타임아웃
+        # 없이 커밋까지 대기)이 발동하므로 명시적으로 끈다.
+        "  hygiene_forced_window_multiplier: 0\n"
     )
 
     gateway_run = importlib.import_module("gateway.run")
@@ -1011,7 +1015,11 @@ def _make_cooldown_runner(monkeypatch, tmp_path, agent_cls, session_db, session_
     cfg_path.write_text(
         "compression:\n"
         "  enabled: true\n"
-        "  hygiene_failure_cooldown_seconds: 300\n",
+        "  hygiene_failure_cooldown_seconds: 300\n"
+        # [2026-08-08] cooldown 계약 검증용 러너 — 축소 임계에서는 forced
+        # 창(1.5배 emergency, cooldown override가 스펙)이 항상 발동하므로
+        # 명시적으로 꺼서 NON-emergency 쿨다운 경로를 고정한다.
+        "  hygiene_forced_window_multiplier: 0\n",
         encoding="utf-8",
     )
 

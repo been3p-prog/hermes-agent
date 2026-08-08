@@ -86,7 +86,9 @@ _MESSAGES = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 # ---------------------------------------------------------------------------
 
 
-def test_concurrent_compressions_same_session_serialize(tmp_path: Path) -> None:
+def test_concurrent_compressions_same_session_serialize(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Two agents sharing a session_id must not both rotate it.
 
     The per-session compression lock (added in #34351) serializes concurrent
@@ -98,7 +100,20 @@ def test_concurrent_compressions_same_session_serialize(tmp_path: Path) -> None:
     ``test_compression_concurrent_fork.py`` but scoped to the two-agent /
     same-session shape most likely to occur in practice: the main-turn agent
     and its background-review fork both hitting the compression threshold.
+
+    [2026-08-08] The in-process singleflight registry now resolves this race
+    BEFORE the durable lock (the second attempt no-ops without a worker). The
+    durable lock stays the last line of defence for contention the registry
+    cannot see (cross-process, registry bypass) — so this test disarms the
+    registry to keep exercising the lock's own serialization contract.
     """
+    from agent import conversation_compression as _ccz
+
+    monkeypatch.setattr(
+        _ccz,
+        "_register_session_compression",
+        lambda _sid, _fence, forced=False: (True, None),
+    )
     db = SessionDB(db_path=tmp_path / "state.db")
     shared_sid = "SHARED_SESSION_CONCURRENT"
     db.create_session(shared_sid, source="discord")

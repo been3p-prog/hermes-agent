@@ -1885,6 +1885,16 @@ class CompressionSessionBusyError(RuntimeError):
     """A non-owner tried to write while compression owns the session."""
 
 
+class CompactionSnapshotMismatch(RuntimeError):
+    """[2026-08-08] ``archive_and_compact_cas`` refused a stale commit.
+
+    The ACTIVE prefix captured by :meth:`SessionDB.capture_compaction_snapshot`
+    changed between summary start and commit (another compaction/rewind won),
+    or committing would orphan a suffix tool result whose call lives in the
+    summarized prefix. The caller must abort as a no-op and let a fresh
+    attempt re-snapshot (DIAG_20260808 §4-6)."""
+
+
 class SessionCompressionInProgressError(CompressionSessionBusyError):
     """A concurrent writer collided with a *live* compression lock.
 
@@ -7311,6 +7321,174 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     (inserted, tool_calls_total, patched_model_config, session_id),
                 )
             return inserted
+
+        return self._execute_write(_do)
+
+    # ── [2026-08-08] forced-commit-window CAS (DIAG_20260808 §4) ──────────
+    # 요약이 도는 동안 라이브 suffix가 붙은 세션에 대해, "프리픽스 불변"을
+    # 검증(CAS)하고 통과 시에만 [요약 + suffix 원본] 순서로 원자 재게시한다.
+    # suffix 행은 dict 왕복 없이 컬럼 전체를 SQL로 복사해 byte-identical 보존.
+
+    @staticmethod
+    def _compaction_digest(rows: List[tuple]) -> str:
+        h = hashlib.sha256()
+        for row in rows:
+            for value in row:
+                h.update(repr(value).encode("utf-8", "replace"))
+                h.update(b"\x1f")
+            h.update(b"\x1e")
+        return h.hexdigest()
+
+    _COMPACTION_SNAPSHOT_SQL = (
+        "SELECT id, role, content, tool_call_id, tool_calls FROM messages "
+        "WHERE session_id = ? AND active = 1 ORDER BY id"
+    )
+
+    def capture_compaction_snapshot(self, session_id: str) -> Dict[str, Any]:
+        """Snapshot the ACTIVE prefix before summary work begins (§4-1).
+
+        The returned mapping is opaque to callers; feed it unchanged into
+        :meth:`archive_and_compact_cas`. Rows appended AFTER this snapshot are
+        the "suffix" that a validated late commit will preserve.
+        """
+        with self._read_ctx() as conn:
+            rows = conn.execute(self._COMPACTION_SNAPSHOT_SQL, (session_id,)).fetchall()
+        rows = [tuple(r) for r in rows]
+        return {
+            "session_id": session_id,
+            "max_row_id": int(rows[-1][0]) if rows else 0,
+            "row_count": len(rows),
+            "digest": self._compaction_digest(rows),
+        }
+
+    def archive_and_compact_cas(
+        self,
+        session_id: str,
+        compacted_messages: List[Dict[str, Any]],
+        *,
+        snapshot: Dict[str, Any],
+        model_config_patch: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Prefix-validated in-place compaction that PRESERVES a live suffix.
+
+        Semantics match :meth:`archive_and_compact` except:
+
+        1. The commit is admitted ONLY if the active rows with
+           ``id <= snapshot.max_row_id`` are exactly the snapshotted prefix
+           (count + digest). Anything else raises
+           :class:`CompactionSnapshotMismatch` and mutates nothing.
+        2. Active rows PAST the snapshot (the live suffix) survive: they are
+           soft-archived like everything else and immediately re-published as
+           fresh active rows AFTER the compacted summary, via a column-for-
+           column SQL copy (schema-proof, byte-identical, tool pairing kept).
+        3. A suffix ``tool`` row whose ``tool_call_id`` pairs with a call in
+           the summarized prefix refuses the commit (§4 pairing boundary) —
+           committing would orphan the result.
+        """
+        if not isinstance(snapshot, dict) or snapshot.get("session_id") != session_id:
+            raise CompactionSnapshotMismatch(
+                "compaction snapshot missing or bound to a different session"
+            )
+        snap_max = int(snapshot.get("max_row_id") or 0)
+        snap_count = int(snapshot.get("row_count") or 0)
+        snap_digest = str(snapshot.get("digest") or "")
+
+        def _do(conn):
+            active = [
+                tuple(r)
+                for r in conn.execute(
+                    self._COMPACTION_SNAPSHOT_SQL, (session_id,)
+                ).fetchall()
+            ]
+            prefix = [r for r in active if int(r[0]) <= snap_max]
+            suffix = [r for r in active if int(r[0]) > snap_max]
+            if len(prefix) != snap_count or self._compaction_digest(prefix) != snap_digest:
+                raise CompactionSnapshotMismatch(
+                    f"compaction snapshot mismatch for session {session_id}: "
+                    f"active prefix rows={len(prefix)} vs snapshot={snap_count} "
+                    "— the summarized range changed; refusing the stale commit"
+                )
+            suffix_call_ids: set = set()
+            for row in suffix:
+                raw_calls = row[4]
+                if not raw_calls:
+                    continue
+                try:
+                    for call in json.loads(raw_calls) or []:
+                        call_id = (call or {}).get("id")
+                        if call_id:
+                            suffix_call_ids.add(str(call_id))
+                except (TypeError, ValueError):
+                    continue
+            for row in suffix:
+                if row[1] == "tool" and row[3] and str(row[3]) not in suffix_call_ids:
+                    raise CompactionSnapshotMismatch(
+                        f"suffix tool result (row {row[0]}) pairs with a call in "
+                        "the summarized prefix; committing would orphan it"
+                    )
+
+            patched_model_config = None
+            if model_config_patch is not None:
+                patched_model_config = self._merge_model_config_json(
+                    conn, session_id, model_config_patch, on_missing="raise"
+                )
+            suffix_ids = [int(r[0]) for r in suffix]
+            conn.execute(
+                "UPDATE messages SET active = 0, compacted = 1 "
+                "WHERE session_id = ? AND active = 1",
+                (session_id,),
+            )
+            inserted, tool_calls_total = self._insert_message_rows(
+                conn, session_id, compacted_messages
+            )
+            if suffix_ids:
+                columns = [
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(messages)")
+                    if row[1] != "id"
+                ]
+                select_exprs = []
+                for column in columns:
+                    if column == "active":
+                        select_exprs.append("1")
+                    elif column == "compacted":
+                        select_exprs.append("0")
+                    else:
+                        select_exprs.append(f'"{column}"')
+                placeholders = ",".join("?" for _ in suffix_ids)
+                column_list = ",".join(f'"{c}"' for c in columns)
+                conn.execute(
+                    f"INSERT INTO messages ({column_list}) "
+                    f"SELECT {', '.join(select_exprs)} FROM messages "
+                    f"WHERE id IN ({placeholders}) ORDER BY id",
+                    suffix_ids,
+                )
+            suffix_tool_calls = 0
+            for row in suffix:
+                if row[4]:
+                    try:
+                        suffix_tool_calls += len(json.loads(row[4]) or [])
+                    except (TypeError, ValueError):
+                        pass
+            total_active = inserted + len(suffix_ids)
+            if model_config_patch is None:
+                conn.execute(
+                    "UPDATE sessions SET message_count = ?, tool_call_count = ? "
+                    "WHERE id = ?",
+                    (total_active, tool_calls_total + suffix_tool_calls, session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET message_count = ?, tool_call_count = ?, "
+                    "model_config = ? WHERE id = ?",
+                    (
+                        total_active,
+                        tool_calls_total + suffix_tool_calls,
+                        patched_model_config,
+                        session_id,
+                    ),
+                )
+            return total_active
 
         return self._execute_write(_do)
 
